@@ -1,0 +1,51 @@
+name: Test issue title policy
+on:
+  pull_request:
+    paths:
+      - .github/workflows/issue-namespace-lint.yml
+      - .github/workflows/test-issue-title-policy.yml
+permissions:
+  contents: read
+jobs:
+  title-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the installed workflow against an issue fixture
+        env:
+          APPROVED_TITLE: "[Tests] Add unit tests for the gameplay service"
+        run: |
+          set -euo pipefail
+          step='.jobs.check.steps[0]'
+          export TITLE_POLICY="$(yq -r "$step.env.TITLE_POLICY" .github/workflows/issue-namespace-lint.yml)"
+          yq -r "$step.run" .github/workflows/issue-namespace-lint.yml > "$RUNNER_TEMP/check.sh"
+          mkdir -p "$RUNNER_TEMP/mock-bin"
+          cat > "$RUNNER_TEMP/mock-bin/gh" <<'MOCK'
+          #!/usr/bin/env bash
+          set -eu
+          case "$2" in
+            repos/*/issues/1)
+                jq -n --arg title "$TEST_TITLE" --argjson flagged "${FLAGGED:-false}" \
+                  '{title:$title,node_id:"fixture",comments:(if $flagged then 1 else 0 end),labels:(if $flagged then ["needs-namespace"] else [] end)}' ;;
+            graphql)
+                printf '%s\n' '{"pageInfo":{"hasNextPage":false},"previous":{"id":7,"body":"<!-- project-pilot:issue-title --> Old warning"}}' ;;
+            -X) printf '%s\n' "$*" >> "$RUNNER_TEMP/writes" ;;
+            *) exit 1 ;;
+          esac
+          MOCK
+          chmod +x "$RUNNER_TEMP/mock-bin/gh"
+          export PATH="$RUNNER_TEMP/mock-bin:$PATH" ISSUE=1
+          touch "$RUNNER_TEMP/writes"
+          TEST_TITLE="$APPROVED_TITLE" bash "$RUNNER_TEMP/check.sh"
+          test ! -s "$RUNNER_TEMP/writes"
+          TEST_TITLE='[Unregistered] Example' bash "$RUNNER_TEMP/check.sh"
+          grep -Fq 'labels[]=needs-namespace' "$RUNNER_TEMP/writes"
+          grep -Fq 'Findings: unknown-area' "$RUNNER_TEMP/writes"
+          : > "$RUNNER_TEMP/writes"
+          FLAGGED=true TEST_TITLE="$APPROVED_TITLE" bash "$RUNNER_TEMP/check.sh"
+          grep -Fq -- '-X DELETE repos/'"$GITHUB_REPOSITORY"'/issues/1/labels/needs-namespace' "$RUNNER_TEMP/writes"
+          grep -Fq -- '-X PATCH repos/'"$GITHUB_REPOSITORY"'/issues/comments/7' "$RUNNER_TEMP/writes"
+          grep -Fq 'The current title passes the mechanical checks.' "$RUNNER_TEMP/writes"
+          if grep -Fq -- '-X POST' "$RUNNER_TEMP/writes"; then exit 1; fi

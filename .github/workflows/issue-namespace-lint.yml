@@ -1,0 +1,112 @@
+name: Issue title lint
+on:
+  issues:
+    types: [opened, edited]
+permissions:
+  issues: write
+concurrency:
+  group: issue-title-${{ github.event.issue.number }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Check the current issue title
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+          TITLE_POLICY: "eyJhcmVhcyI6eyJhbGxvd2VkX2FyZWFzIjpbIlRlc3RzIiwiVHlwZXMiXX0sImNvbW1pdFByZWZpeGVzIjpbImJ1aWxkIiwiY2hvcmUiLCJjaSIsImRvY3MiLCJmZWF0IiwiZml4IiwicGVyZiIsInJlZmFjdG9yIiwicmV2ZXJ0Iiwic3R5bGUiLCJ0ZXN0Il19"
+        run: |
+          node --input-type=commonjs <<'NODE'
+          /** Shared verbatim with the standalone GitHub Actions workflow at render time.
+           * @param {string} title
+           * @param {{allowed_areas: string[], allowed_stacks?: string[][]}} areas
+           * @param {string[]} commitPrefixes
+           * @returns {{rule: string, text: string}[]}
+           */
+          function checkIssueTitle(title, areas, commitPrefixes) {
+            const findings = [];
+            const prefix = title.match(/^(?:\[[^\[\]\r\n]+\])+/u)?.[0] ?? "";
+            const names = Array.from(prefix.matchAll(/\[([^\]]+)\]/gu), match => match[1]);
+            const remainder = title.slice(prefix.length);
+            const summary = remainder.trim();
+
+            if (/[\r\n\u2028\u2029]/u.test(title)) findings.push({ rule: "multiple-lines", text: title });
+            if (!prefix) {
+              findings.push({ rule: title.trimStart().startsWith("[") ? "malformed-prefix" : "missing-prefix", text: title });
+            } else {
+              if (!/^ [^\s\[\]]/u.test(remainder) && summary) {
+                findings.push({ rule: "malformed-prefix", text: title });
+              }
+              for (const name of names) {
+                if (!areas.allowed_areas.includes(name)) findings.push({ rule: "unknown-area", text: name });
+              }
+              if (names.length > 1 && !areas.allowed_stacks?.some(stack =>
+                stack.length === names.length && stack.every((area, index) => area === names[index]))) {
+                findings.push({ rule: "unregistered-stack", text: prefix });
+              }
+            }
+            if (!summary) findings.push({ rule: "empty-summary", text: remainder });
+            const commit = summary.match(/^([a-z]+)(?:\([^)\r\n]+\))?!?:/iu);
+            if (commit && commitPrefixes.includes(commit[1].toLowerCase())) {
+              findings.push({ rule: "commit-prefix", text: commit[0] });
+            }
+            return findings;
+          }
+
+          module.exports = { checkIssueTitle };
+          const { execFileSync } = require("node:child_process");
+          function api(...args) {
+            return execFileSync("gh", ["api", ...args], { encoding: "utf8" }).trim();
+          }
+          const policy = JSON.parse(Buffer.from(process.env.TITLE_POLICY, "base64").toString());
+          const repo = "repos/" + process.env.GITHUB_REPOSITORY;
+          const path = repo + "/issues/" + process.env.ISSUE;
+          function readIssue() {
+            return JSON.parse(api(path, "--jq", "{title, node_id, comments, labels: [.labels[].name]}"));
+          }
+          const issue = readIssue();
+          const findings = checkIssueTitle(issue.title, policy.areas, policy.commitPrefixes);
+          const label = "needs-namespace";
+          const existingLabel = issue.labels.find(name => name.toLowerCase() === label);
+          const marker = "<!-- project-pilot:issue-title -->";
+          let previous;
+          if (issue.comments > 0) {
+            const query = `query($id: ID!, $after: String) {
+              node(id: $id) { ... on Issue { comments(first: 100, after: $after) {
+                nodes { fullDatabaseId body author { __typename login } }
+                pageInfo { hasNextPage endCursor }
+              } } }
+            }`;
+            const bot = '.author.__typename == "Bot" and (.author.login == "github-actions" or .author.login == "github-actions[bot]")';
+            const marked = '(.body | startswith(' + JSON.stringify(marker) + '))';
+            const projection = '.data.node.comments | {pageInfo, previous: (first(.nodes[] | select(' + bot + ' and ' + marked + ') | {id: .fullDatabaseId, body}) // null)}';
+            let after;
+            do {
+              const args = ["graphql", "-f", "query=" + query, "-f", "id=" + issue.node_id, "--jq", projection];
+              if (after) args.push("-f", "after=" + after);
+              const result = JSON.parse(api(...args));
+              previous = result.previous;
+              after = result.pageInfo.hasNextPage && result.pageInfo.endCursor;
+            } while (!previous && after);
+          }
+          const rules = [...new Set(findings.map(finding => finding.rule))];
+          const body = marker + "\n" + (rules.length
+            ? "Please update this issue title. Findings: " + rules.join(", ") + ". Use [Area] Summary. Allowed areas: " + policy.areas.allowed_areas.join(", ") + "."
+            : "The current title passes the mechanical checks.");
+          if (rules.length && !existingLabel) {
+            api("-X", "POST", path + "/labels", "-f", "labels[]=" + label);
+          } else if (!rules.length && existingLabel) {
+            try {
+              api("-X", "DELETE", path + "/labels/" + encodeURIComponent(existingLabel), "--include");
+            } catch (error) {
+              if (!/^HTTP\/\S+ 404\b/m.test(error.stdout ?? "") ||
+                  readIssue().labels.some(name => name.toLowerCase() === label)) throw error;
+            }
+          }
+          if (previous && previous.body !== body) {
+            api("-X", "PATCH", repo + "/issues/comments/" + previous.id, "-f", "body=" + body);
+          } else if (!previous && rules.length) {
+            api("-X", "POST", path + "/comments", "-f", "body=" + body);
+          }
+          NODE
