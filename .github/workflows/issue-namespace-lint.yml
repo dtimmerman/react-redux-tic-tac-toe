@@ -6,7 +6,6 @@ permissions:
   issues: write
 jobs:
   check:
-    if: github.event.action == 'opened' || github.event.changes.title
     concurrency:
       group: issue-title-${{ github.event.issue.number }}
       cancel-in-progress: false
