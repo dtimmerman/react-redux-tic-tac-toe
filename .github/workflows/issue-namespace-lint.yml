@@ -4,11 +4,12 @@ on:
     types: [opened, edited]
 permissions:
   issues: write
-concurrency:
-  group: issue-title-${{ github.event.issue.number }}
-  cancel-in-progress: false
 jobs:
   check:
+    if: github.event.action == 'opened' || github.event.changes.title
+    concurrency:
+      group: issue-title-${{ github.event.issue.number }}
+      cancel-in-progress: false
     runs-on: ubuntu-26.04
     steps:
       - name: Check the current issue title
