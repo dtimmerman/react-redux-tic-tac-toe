@@ -26,7 +26,11 @@ jobs:
           #!/usr/bin/env bash
           set -eu
           case "$2" in
-            repos/*/issues/1) jq -n --arg title "$TEST_TITLE" '{title:$title,comments:0,labels:[]}' ;;
+            repos/*/issues/1)
+                jq -n --arg title "$TEST_TITLE" --argjson flagged "${FLAGGED:-false}" \
+                  '{title:$title,node_id:"fixture",comments:(if $flagged then 1 else 0 end),labels:(if $flagged then ["needs-namespace"] else [] end)}' ;;
+            graphql)
+                printf '%s\n' '{"pageInfo":{"hasNextPage":false},"previous":{"id":7,"body":"<!-- project-pilot:issue-title --> Old warning"}}' ;;
             -X) printf '%s\n' "$*" >> "$RUNNER_TEMP/writes" ;;
             *) exit 1 ;;
           esac
@@ -39,3 +43,9 @@ jobs:
           TEST_TITLE='[Unregistered] Example' bash "$RUNNER_TEMP/check.sh"
           grep -Fq 'labels[]=needs-namespace' "$RUNNER_TEMP/writes"
           grep -Fq 'Findings: unknown-area' "$RUNNER_TEMP/writes"
+          : > "$RUNNER_TEMP/writes"
+          FLAGGED=true TEST_TITLE="$APPROVED_TITLE" bash "$RUNNER_TEMP/check.sh"
+          grep -Fq -- '-X DELETE repos/'"$GITHUB_REPOSITORY"'/issues/1/labels/needs-namespace' "$RUNNER_TEMP/writes"
+          grep -Fq -- '-X PATCH repos/'"$GITHUB_REPOSITORY"'/issues/comments/7' "$RUNNER_TEMP/writes"
+          grep -Fq 'The current title passes the mechanical checks.' "$RUNNER_TEMP/writes"
+          if grep -Fq -- '-X POST' "$RUNNER_TEMP/writes"; then exit 1; fi
